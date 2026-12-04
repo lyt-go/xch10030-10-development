@@ -99,7 +99,8 @@ def create_entry(module: str, payload: EntryPayload) -> ActionResult:
 @router.post("/{module}/{entry_id}/actions", response_model=ActionResult)
 def run_action(module: str, entry_id: int, payload: ActionPayload) -> ActionResult:
     service = require_service(module)
-    entry, message = service.run_action(entry_id, payload.action.strip())
+    entry, message = service.run_action(
+        entry_id, payload.action.strip(), payload.operator)
     return ActionResult(ok=entry is not None, message=message, entry=entry)
 
 
@@ -152,3 +153,38 @@ def system_health() -> dict[str, Any]:
 def cross_snapshot() -> dict[str, Any]:
     """全局跨模块数据快照，供前端仪表板使用"""
     return cross.cross_snapshot()
+
+
+@cross_router.get("/handover-guide")
+def handover_guide(
+    collection_no: str = Query(..., description="藏品编号，如 ARTI-0002"),
+    unit: str | None = Query(default=None, description="经办单位（核对归属权限）"),
+    return_no: str | None = Query(default=None, description="原归还号（可选）"),
+) -> dict[str, Any]:
+    """现场交接指引：外借方交运后，司机/现场收件人/责任单位的可执行步骤与拦截原因。"""
+    return cross.handover_guide(collection_no, unit, return_no)
+
+
+@cross_router.get("/handover-certificate")
+def handover_certificate(
+    return_no: str = Query(..., description="原归还号"),
+) -> dict[str, Any]:
+    """按原归还号出具现场收件人可执行、可查回的交接凭据。"""
+    result = cross.handover_certificate(return_no)
+    if result is None:
+        raise HTTPException(status_code=404, detail=f"原归还号 {return_no} 无对应外借交还记录")
+    return result
+
+
+@cross_router.get("/historical-returns")
+def historical_returns(
+    collection_no: str | None = Query(default=None, description="当时藏品号/藏品编号"),
+    return_no: str | None = Query(default=None, description="原归还号"),
+    responsible_unit: str | None = Query(default=None, description="责任单位"),
+) -> dict[str, Any]:
+    """办过的外借交还按当时藏品号和责任单位调阅（仅已结交归档的记录）。"""
+    return cross.historical_return_query(
+        collection_no=collection_no,
+        return_no=return_no,
+        responsible_unit=responsible_unit,
+    )

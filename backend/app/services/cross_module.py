@@ -455,3 +455,265 @@ def cross_snapshot() -> dict[str, Any]:
         sn[name] = {"total": len(rows), "by_status": by_status,
                      "abnormal": sum(1 for r in rows if r.get("abnormal"))}
     return sn
+
+
+# ── 馆际移交 / 注销归属 / 外借归还 跨模块校验 ────────────────────────
+#
+# 业务背景：馆际保管移交后，注销经办权限以《注销归属核定单》为准；旧收藏单位
+# 已失去保管职责，不能越权签发注销或新借出，但仍可补齐自己承办的历史交还。
+# 有未结交还的藏品不能一边签发有效注销、一边放行新的借出。
+
+CERT_MODULE = "cancellation_attribution"
+# 核定单中代表“归属仍有效”的状态（复核通过已签发，或已据此完成注销）。
+VALID_CERT_STATUSES = ("归属核定", "注销已签发")
+# 外借记录中代表“交还尚未结交（仍有在途/未交收责任）”的状态。
+# 注意：仅“申请中”的新借出申请尚未形成实际外借与交还义务，不计入未结交还。
+OPEN_RETURN_STATUSES = ("已批准", "已借出", "逾期未还", "归还在途", "待交收")
+# 已经结交、可供历史调阅的归还状态。
+CLOSED_RETURN_STATUSES = ("已归还", "补签归还")
+
+
+def find_artifact(collection_no: str) -> dict[str, Any] | None:
+    """按藏品编号定位藏品档案。"""
+    code = str(collection_no or "").strip()
+    if not code:
+        return None
+    return next(
+        (r for r in _rows("artifact_register") if str(r.get("藏品编号")) == code),
+        None,
+    )
+
+
+def find_cert(collection_no: str) -> dict[str, Any] | None:
+    """定位某藏品当前有效的注销归属核定单。"""
+    code = str(collection_no or "").strip()
+    if not code:
+        return None
+    return next(
+        (r for r in _rows(CERT_MODULE)
+         if str(r.get("藏品编号")) == code and r.get("status") in VALID_CERT_STATUSES),
+        None,
+    )
+
+
+def has_valid_cert(collection_no: str) -> bool:
+    return find_cert(collection_no) is not None
+
+
+def mark_cert_cancellation_issued(collection_no: str, cancel_no: str) -> dict[str, Any] | None:
+    """文物登记完成注销后，在同一事务内把核定单回填为「注销已签发」。"""
+    rows = _rows(CERT_MODULE)
+    target = next(
+        (r for r in rows
+         if str(r.get("藏品编号")) == str(collection_no)
+         and r.get("status") in VALID_CERT_STATUSES),
+        None,
+    )
+    if target is None:
+        return None
+    target["status"] = "注销已签发"
+    target["pending"] = False
+    target["注销单号"] = cancel_no
+    store.write_module(CERT_MODULE, rows)
+    return target
+
+
+def is_artifact_cancelled(collection_no: str) -> bool:
+    artifact = find_artifact(collection_no)
+    return bool(artifact and artifact.get("status") == "注销")
+
+
+def open_loans(collection_no: str) -> list[dict[str, Any]]:
+    """该藏品尚未结交的外借/归还记录。"""
+    code = str(collection_no or "").strip()
+    if not code:
+        return []
+    return [
+        r for r in _rows("loan_out")
+        if str(r.get("藏品编号")) == code and r.get("status") in OPEN_RETURN_STATUSES
+    ]
+
+
+def has_open_return(collection_no: str) -> bool:
+    return bool(open_loans(collection_no))
+
+
+def loan_by_return_no(return_no: str) -> dict[str, Any] | None:
+    """按原归还号定位外借交还记录（该号在补签、交收各环节保持不变）。"""
+    no = str(return_no or "").strip()
+    if not no:
+        return None
+    return next(
+        (r for r in _rows("loan_out") if str(r.get("原归还号")) == no),
+        None,
+    )
+
+
+def _unit_matches(unit: str | None, *candidates: Any) -> bool:
+    """经办单位与候选单位做包含匹配，兼容空值与简称。"""
+    if not unit:
+        return False
+    unit = unit.strip()
+    return any(unit and unit in str(c or "") or (c and str(c) in unit)
+               for c in candidates)
+
+
+def unit_holds_attribution(unit: str | None, collection_no: str) -> bool:
+    """判断某单位是否持有该藏品的有效归属（即核定单上的现归属单位）。"""
+    cert = find_cert(collection_no)
+    artifact = find_artifact(collection_no)
+    if not unit:
+        return False
+    if cert and _unit_matches(unit, cert.get("现归属单位")):
+        return True
+    # 尚未签发核定单的藏品，以登记的收藏单位为准。
+    if not cert and artifact and _unit_matches(unit, artifact.get("收藏单位")):
+        return True
+    return False
+
+
+def historical_return_query(
+    *,
+    collection_no: str | None = None,
+    return_no: str | None = None,
+    responsible_unit: str | None = None,
+) -> dict[str, Any]:
+    """办过的外借交还按当时藏品号和责任单位调阅；原归还号亦可直接检索。
+
+    只返回已经结交（已归还/补签归还）的记录，并保留当时的藏品号、责任单位、
+    原归还号与交接凭据号，保证历史单据可查回、不被后续注销改写。
+    """
+    code = str(collection_no or "").strip()
+    no = str(return_no or "").strip()
+    unit = str(responsible_unit or "").strip()
+    items: list[dict[str, Any]] = []
+    for r in _rows("loan_out"):
+        if r.get("status") not in CLOSED_RETURN_STATUSES:
+            continue
+        if code and str(r.get("藏品编号")) != code and str(r.get("当时藏品号")) != code:
+            continue
+        if no and str(r.get("原归还号")) != no:
+            continue
+        if unit and not _unit_matches(unit, r.get("责任单位"), r.get("借用单位")):
+            continue
+        items.append({
+            "id": r["id"],
+            "原归还号": r.get("原归还号", ""),
+            "藏品编号": r.get("藏品编号", ""),
+            "当时藏品号": r.get("当时藏品号", r.get("藏品编号", "")),
+            "借用单位": r.get("借用单位", ""),
+            "责任单位": r.get("责任单位", ""),
+            "交接仓点": r.get("交接仓点", ""),
+            "交接凭据号": r.get("交接凭据号", ""),
+            "借展项目": r.get("借展项目", ""),
+            "经办人": r.get("经办人", ""),
+            "归还状态": r.get("归还状态", ""),
+            "status": r.get("status", ""),
+            "备注说明": r.get("备注说明", ""),
+        })
+    return {
+        "query": {"藏品编号": code, "原归还号": no, "责任单位": unit},
+        "total": len(items),
+        "items": items,
+    }
+
+
+def handover_certificate(return_no: str) -> dict[str, Any] | None:
+    """为现场收件人生成可执行、可查回的交接凭据（按原归还号）。"""
+    record = loan_by_return_no(return_no)
+    if record is None:
+        return None
+    return {
+        "原归还号": record.get("原归还号", ""),
+        "藏品编号": record.get("藏品编号", ""),
+        "当时藏品号": record.get("当时藏品号", record.get("藏品编号", "")),
+        "借用单位": record.get("借用单位", ""),
+        "责任单位": record.get("责任单位", ""),
+        "交接仓点": record.get("交接仓点", ""),
+        "交接凭据号": record.get("交接凭据号", ""),
+        "当前状态": record.get("status", ""),
+        "归还状态": record.get("归还状态", ""),
+        "运输任务号": record.get("运输任务号", ""),
+        "押运司机": record.get("押运司机", ""),
+        "现场执行指引": [
+            f"核对原归还号 {record.get('原归还号', '')} 与箱内文物号",
+            f"在 {record.get('交接仓点', '指定仓点')} 清点箱件并检查外包装",
+            "由现场收件人签收，系统执行「到场签收」生成交接凭据",
+            "责任单位凭同一原归还号执行「补签归还」完成历史交还归档",
+        ],
+    }
+
+
+def handover_guide(
+    collection_no: str,
+    unit: str | None = None,
+    return_no: str | None = None,
+) -> dict[str, Any]:
+    """给现场人员一份能执行的交接指引：瓷瓶由外借方交运后的可操作步骤。"""
+    code = str(collection_no or "").strip()
+    artifact = find_artifact(code)
+    cert = find_cert(code)
+    opens = open_loans(code)
+    if return_no:
+        record = loan_by_return_no(return_no)
+    elif opens:
+        record = opens[0]
+    else:
+        # 结交完成后未结交还列表已清空，回退到该藏品最近一笔带原归还号的历史单据，
+        # 保证现场人员（含司机交收仓点）的指引在归档后仍可查回。
+        history = [r for r in _rows("loan_out")
+                   if str(r.get("藏品编号")) == code and r.get("原归还号")]
+        record = history[-1] if history else None
+
+    steps: list[dict[str, Any]] = []
+    # 1) 外借方交运后，司机上报交车（运输在途）。
+    steps.append({
+        "step": 1, "动作": "交车上报", "执行方": "外借方/押运司机",
+        "说明": "外借方交运后由司机上报已交车，外借记录进入「归还在途」，凭原归还号可全程查回。",
+    })
+    # 2) 现场收件人到场签收。
+    steps.append({
+        "step": 2, "动作": "到场签收", "执行方": "现场收件人",
+        "说明": "在交接仓点核对原归还号与文物号后签收，状态转「待交收」并生成交接凭据。",
+    })
+    # 3) 责任单位补签归还（允许旧馆补齐自己承办的历史交还）。
+    steps.append({
+        "step": 3, "动作": "补签归还", "执行方": record.get("责任单位", "") if record else "历史承办单位",
+        "说明": "原承办单位凭同一原归还号补签，关闭历史交还；该动作不要求其仍持有保管职责。",
+    })
+    # 4) 无未结交还后，现归属单位在文物登记签发注销。
+    steps.append({
+        "step": 4, "动作": "注销档案", "执行方": cert.get("现归属单位", "") if cert else "现归属单位",
+        "说明": "仅当持有有效《注销归属核定单》且无未结交还时，方可在文物登记签发注销。",
+    })
+
+    blockers: list[str] = []
+    if artifact is None:
+        blockers.append(f"藏品编号 {code} 未在文物登记中找到档案")
+    if cert is None:
+        blockers.append("缺少有效《注销归属核定单》，注销经办权限无法核对")
+    if opens:
+        blockers.append(
+            "存在未结交还：" + "、".join(
+                f"{r.get('原归还号', '无号')}（{r.get('status')}）" for r in opens
+            )
+        )
+    if unit and cert and not unit_holds_attribution(unit, code):
+        blockers.append(f"经办单位「{unit}」不是核定单现归属单位，不能签发注销或新借出")
+
+    return {
+        "藏品编号": code,
+        "藏品名称": artifact.get("藏品名称", "") if artifact else "",
+        "收藏单位": artifact.get("收藏单位", "") if artifact else "",
+        "原收藏单位": artifact.get("原收藏单位", "") if artifact else "",
+        "核定单号": cert.get("核定单号", "") if cert else "",
+        "现归属单位": cert.get("现归属单位", "") if cert else "",
+        "核定单状态": cert.get("status", "") if cert else "",
+        "原归还号": record.get("原归还号", "") if record else "",
+        "交接仓点": record.get("交接仓点", "") if record else "",
+        "交接凭据号": record.get("交接凭据号", "") if record else "",
+        "has_open_return": bool(opens),
+        "can_cancel": not blockers,
+        "blockers": blockers,
+        "steps": steps,
+    }

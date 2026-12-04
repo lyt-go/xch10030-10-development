@@ -59,7 +59,8 @@ npm run dev
 | 环境监控 | `env_monitor` | 环境记录 | 监测区域、温度、湿度 |
 | 虫霉防治 | `pest_control` | 防治记录 | 监测区域、虫害种类、霉变程度 |
 | 展览筹划 | `exhibit_plan` | 展览项目 | 展览名称、展览主题、借展文物 |
-| 外借管理 | `loan_out` | 借展档案 | 藏品编号、借用单位、借展项目 |
+| 外借管理 | `loan_out` | 借展档案 | 藏品编号、借用单位、责任单位、原归还号、交接仓点、交接凭据号、归还状态 |
+| 注销归属核定 | `cancellation_attribution` | 注销归属核定单 | 核定单号、藏品编号、原收藏单位、现归属单位、复核人 |
 | 运输记录 | `transport_record` | 运输档案 | 运输任务、文物清单、运输方式 |
 | 保险管理 | `insurance_policy` | 保单档案 | 关联文物、保险公司、保险金额 |
 | 数字化项目 | `digitize_project` | 采集任务 | 关联藏品、采集方式、分辨率 |
@@ -75,3 +76,29 @@ npm run dev
 - 各模块的校验和状态流转位于对应的服务文件中。
 - 列表接口统一返回 `{ items, total, page, size }`，动作接口统一返回 `{ ok, message }`。
 - 状态流转只允许在 `app/services` 里改，路由层不做业务判断。
+- 动作接口可选上送 `operator`（经办单位），馆际移交后据此核对注销/外借/归还的经办权限。
+
+## 馆际移交与注销归属
+
+馆际保管移交后，注销经办权限以《注销归属核定单》为准（`cancellation_attribution`）：
+
+- 文物登记的「注销档案」必须先有有效核定单，且无未结交还的外借；已失去保管职责的
+  旧馆越权注销会被拒绝，仅核定单上的现归属单位可签发，注销后核定单同事务回填
+  「注销已签发」。
+- 外借管理依据核定单限制新借出：已有有效核定单或已注销、或仍有未结交还时，
+  「提交申请/批准借出」一律拒绝；非现归属单位的越权新借出拒绝。
+- 旧馆主持的历史外借仍可补齐：`交车上报（归还在途）→ 到场签收（待交收，生成交接凭据）
+  → 补签归还`。补签只允许原承办责任单位凭同一「原归还号」办理，全程该号不变、可查回。
+- 现场交接与历史调阅走跨模块接口：
+  - `GET /api/cross/handover-guide?collection_no=&unit=&return_no=` 现场可执行交接指引与拦截原因
+  - `GET /api/cross/handover-certificate?return_no=` 按原归还号出具可执行、可查回的交接凭据
+  - `GET /api/cross/historical-returns?collection_no=&return_no=&responsible_unit=` 按当时藏品号/责任单位调阅已归档交还
+
+## 验收测试
+
+```bash
+cd backend
+.venv/bin/python tests/test_custody_handover.py
+```
+
+测试使用独立临时库（`WORKBENCH_DB` 指向系统临时目录），不污染运行库，覆盖上述全部规则。

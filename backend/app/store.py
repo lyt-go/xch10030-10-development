@@ -66,6 +66,23 @@ class Store:
     def find(self, module, entry_id):
         return next((row for row in self.rows(module) if row["id"] == entry_id), None)
 
+    def write_module(self, module, records):
+        """在当前写事务内回写另一个模块（同一连接、同一事务，保证跨模块联动原子提交）。
+
+        非当前模块经 rows() 读到的是独立的 JSON 副本，直接改它不会落库，
+        必须用本方法显式 UPDATE；当前模块由 edit() 退出时统一写回，无需调用。
+        """
+        active = self.active.get()
+        payload = json.dumps(records, ensure_ascii=False)
+        if active:
+            db, current, _ = active
+            if module == current:
+                return
+            db.execute("UPDATE modules SET records=? WHERE name=?", (payload, module))
+            return
+        with closing(self.connect()) as db, db:
+            db.execute("UPDATE modules SET records=? WHERE name=?", (payload, module))
+
     def overview(self):
         with closing(self.connect()) as db:
             modules = []

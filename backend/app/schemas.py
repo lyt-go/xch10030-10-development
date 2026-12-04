@@ -29,3 +29,5 @@ class EntryPayload(BaseModel):
 class ActionPayload(BaseModel):
     action: str
     remark: str | None = None
+    # 经办单位：馆际移交后用于核对注销/外借/归还的经办权限（可空，空时仅做单据级校验）。
+    operator: str | None = None

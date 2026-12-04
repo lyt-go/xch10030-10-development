@@ -6,6 +6,21 @@
         <p class="page-desc">{{ meta.desc }}</p>
       </div>
       <div class="page-actions">
+        <label class="unit-picker">
+          <span>经办单位</span>
+          <input
+            v-model="operatorUnit"
+            list="operator-units"
+            data-testid="operator-unit"
+            placeholder="选择经办单位（核对经办权限）"
+          />
+          <datalist id="operator-units">
+            <option value="省博物馆瓷器库"></option>
+            <option value="市陶瓷博物馆新馆瓷器库"></option>
+            <option value="市考古遗址博物馆"></option>
+            <option value="省博物馆青铜器库"></option>
+          </datalist>
+        </label>
         <button class="btn primary" data-testid="open-create" type="button" @click="openCreate">
           登记{{ meta.entity }}
         </button>
@@ -115,6 +130,8 @@ const filterFields = meta.fields.slice(0, 3)
 const showCreate = ref(false)
 const creating = ref(false)
 const createValues = ref<Record<string, string>>({})
+// 馆际移交后的经办单位：随动作上送，后端据此核对注销/外借/归还的经办权限。
+const operatorUnit = ref('')
 const stats = computed(() => [
   { label: meta.metrics[0], value: total.value },
   { label: meta.metrics[1], value: rows.value.filter((row) => row.status === meta.statuses[1]).length },
@@ -168,7 +185,7 @@ async function submitCreate() {
 async function runAction(action: string, row: EntryRow) {
   errorMessage.value = ''
   try {
-    const result = await applyAction(meta.key, Number(row.id), action)
+    const result = await applyAction(meta.key, Number(row.id), action, operatorUnit.value.trim())
     if (!result.ok) throw new Error(result.message)
     await reload()
   } catch (error) {
